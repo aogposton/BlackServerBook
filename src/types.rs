@@ -308,6 +308,15 @@ pub struct MomentMetadata {
     // navigated there on purpose; there's nothing to declutter).
     #[serde(default)]
     pub reveal_lead: Option<String>,
+    // Rough time estimate in minutes (2026-09-14) — how long the moment is
+    // expected to take, typed as est:/estimate: in quick-capture ("30m",
+    // "1h", "1h30m", or a bare number of minutes — see
+    // quick_capture.rs::parse_estimate_token) or set from the Organize
+    // flow's quick-pick buttons. Purely informational for now (no rollup/
+    // total-time-today view yet) — shown as a "~30m" badge on the moment
+    // row and editable in the task detail panel same as due_at.
+    #[serde(default)]
+    pub estimate_minutes: Option<i64>,
 }
 
 

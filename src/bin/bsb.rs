@@ -227,6 +227,7 @@ async fn cmd_add(text: &str, synced: bool) -> Result<(), String> {
             momento_completed_occurrences: vec![],
             momento_excluded_occurrences: vec![],
             reveal_lead: None,
+            estimate_minutes: parsed.estimate_minutes,
         };
         storage.update_moment_field(created.id.clone(), "metadata", serde_json::json!(metadata)).await
             .map_err(|e| e.to_string())?;

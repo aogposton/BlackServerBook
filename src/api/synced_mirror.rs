@@ -32,8 +32,21 @@ const MOMENTS_KEY: &str = "peeplist_synced_cache:moments";
 const ENTITIES_KEY: &str = "peeplist_synced_cache:entities";
 const ENTITY_TYPES_KEY: &str = "peeplist_synced_cache:entity_types";
 
+// web_sys::window() panics at runtime on a native (non-wasm) target —
+// same hazard already guarded everywhere else in this app (local.rs,
+// main.rs's startup effect, navbar.rs's token persistence). No desktop-
+// side mirror exists yet (same "no persistence yet on desktop" gap noted
+// on several of AppState's own fields in main.rs), so this just always
+// misses on desktop: every caller here already treats `None`/a no-op as
+// the cold-cache case, so SupabaseStorage's reads simply always fall
+// through to the network instead of a cache hit.
+#[cfg(not(feature = "desktop"))]
 fn local_storage() -> Option<Storage> {
     web_sys::window().and_then(|w| w.local_storage().ok().flatten())
+}
+#[cfg(feature = "desktop")]
+fn local_storage() -> Option<Storage> {
+    None
 }
 
 // MomentType/EntityType's `created_at` is `#[serde(skip_serializing,

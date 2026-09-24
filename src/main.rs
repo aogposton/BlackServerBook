@@ -332,6 +332,19 @@ pub struct AppState {
     // it" stage).
     pub on_the_fly_open: Signal<bool>,
     pub on_the_fly_task: Signal<Option<MomentType>>,
+    // Find (2026-09-14) — a searchable overlay over every moment in the
+    // active vault, not scoped to whichever view/entity is currently being
+    // browsed (unlike the per-view lists, which only ever show a filtered
+    // subset). Gates FindCmp the same way on_the_fly_open gates OnTheFlyCmp
+    // — see layouts/navbar.rs for the trigger and components/find.rs for
+    // the overlay itself.
+    pub find_open: Signal<bool>,
+    // Organize (2026-09-14) — walks every open moment one at a time with
+    // quick-edit controls for priority/due/estimate/project/entity/tags,
+    // for triaging a big backlog of under-specified moments fast instead of
+    // opening each one individually. Same gating pattern as find_open —
+    // see components/organize.rs.
+    pub organize_open: Signal<bool>,
     // Local-first pivot Phase 1b (see memory reference_local_first_pivot_plan).
     // Defaults to Synced, not Local as the plan's eventual design intends —
     // the Local vault is a stub until Phase 1d/1e build the real flat-file
@@ -485,6 +498,8 @@ fn App() -> Element {
         list_density: Signal::new(ListDensity::Compact),
         full_editor_open: Signal::new(false),
         on_the_fly_open: Signal::new(false),
+        find_open: Signal::new(false),
+        organize_open: Signal::new(false),
         on_the_fly_task: Signal::new(None),
         active_vault: Signal::new(VaultKind::Synced),
         urgency_weights: Signal::new(UrgencyWeights::default()),
@@ -574,7 +589,11 @@ fn App() -> Element {
         }
     });
 
+    // Service worker registration (PWA) is a browser-only concept —
+    // document::eval is a web-only bridge to real JS, panics on a native
+    // target same as everywhere else this comment appears.
     let mut sw_registered = use_signal(|| false);
+    #[cfg(not(feature = "desktop"))]
     use_effect(move || {
         if *sw_registered.read() {
             return;
@@ -585,7 +604,11 @@ fn App() -> Element {
         });
     });
 
+    // Same document::eval hazard — no global-JS-error listener on desktop
+    // yet (native panics are already caught differently, not via a window
+    // 'error' event).
     let mut error_listener_started = use_signal(|| false);
+    #[cfg(not(feature = "desktop"))]
     use_effect(move || {
         if *error_listener_started.read() {
             return;
@@ -595,11 +618,8 @@ fn App() -> Element {
             let mut eval = document::eval(GLOBAL_ERROR_SCRIPT);
             while let Ok(event) = eval.recv::<GlobalErrorEvent>().await {
                 let token = state.auth_token.read().clone();
-                #[cfg(not(feature = "desktop"))]
                 let user_agent = web_sys::window()
                     .and_then(|w| w.navigator().user_agent().ok());
-                #[cfg(feature = "desktop")]
-                let user_agent = None;
                 spawn(async move {
                     api::report_error(token, event.message, event.context, user_agent).await;
                 });

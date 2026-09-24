@@ -160,6 +160,8 @@ pub struct MomentEntry {
     pub momento_excluded_occurrences: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub reveal_lead: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub estimate_minutes: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -238,6 +240,7 @@ pub(crate) fn moment_to_entry(m: &MomentType) -> MomentEntry {
         momento_completed_occurrences: meta.momento_completed_occurrences,
         momento_excluded_occurrences: meta.momento_excluded_occurrences,
         reveal_lead: meta.reveal_lead,
+        estimate_minutes: meta.estimate_minutes,
     }
 }
 
@@ -258,6 +261,7 @@ pub(crate) fn entry_to_moment(entry: &MomentEntry, entity_id: &str) -> MomentTyp
         momento_completed_occurrences: entry.momento_completed_occurrences.clone(),
         momento_excluded_occurrences: entry.momento_excluded_occurrences.clone(),
         reveal_lead: entry.reveal_lead.clone(),
+        estimate_minutes: entry.estimate_minutes,
     };
     let metadata = if meta == MomentMetadata::default() { None } else { Some(meta) };
     let reactions = entry.reactions.iter().map(|r| entry_to_reaction(r, &entry.id)).collect::<Vec<_>>();
@@ -486,6 +490,8 @@ pub struct BackupMoment {
     pub momento_excluded_occurrences: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub reveal_lead: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub estimate_minutes: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -570,6 +576,7 @@ pub fn build_backup_bundle(
                     momento_completed_occurrences: meta.momento_completed_occurrences,
                     momento_excluded_occurrences: meta.momento_excluded_occurrences,
                     reveal_lead: meta.reveal_lead,
+                    estimate_minutes: meta.estimate_minutes,
                 }
             }).collect(),
         }
@@ -768,6 +775,7 @@ mod tests {
             momento_completed_occurrences: vec![],
             momento_excluded_occurrences: vec![],
             reveal_lead: None,
+            estimate_minutes: Some(90),
         });
 
         let rendered = render_entity_file(&entity, &[with_attrs.clone()], "");
@@ -775,6 +783,7 @@ mod tests {
         assert!(rendered.contains("project: Home.Garden"));
         assert!(rendered.contains("scheduled_at:"));
         assert!(rendered.contains("until_at:"));
+        assert!(rendered.contains("estimate_minutes: 90"));
 
         let parsed = parse_entity_file(&rendered).expect("valid round-trip");
         assert_eq!(parsed.moments[0], with_attrs);

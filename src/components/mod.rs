@@ -24,6 +24,12 @@ pub use moment::CheckboxCmp;
 // pattern moment.rs's own field edits already use, not worth a second copy.
 pub(crate) use moment::patch_moment_metadata;
 
+mod find;
+pub use find::FindCmp;
+
+mod organize;
+pub use organize::OrganizeCmp;
+
 mod sidebar;
 pub use sidebar::views_list_cmp;
 pub use sidebar::entity_list_cmp;

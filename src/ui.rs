@@ -45,6 +45,8 @@ pub fn fa_note_sticky() -> Element { rsx! { i { class: "fa-solid fa-note-sticky"
 
 #[component]
 pub fn fa_expand() -> Element { rsx! { i { class: "fa-solid fa-expand" } } }
+pub fn fa_search() -> Element { rsx! { i { class: "fa-solid fa-magnifying-glass" } } }
+pub fn fa_wand() -> Element { rsx! { i { class: "fa-solid fa-wand-magic-sparkles" } } }
 
 // ----- Slider
 #[derive(Props, Clone, PartialEq)]

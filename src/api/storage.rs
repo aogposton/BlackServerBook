@@ -180,6 +180,7 @@ impl SupabaseStorage {
         Ok(fresh)
     }
 
+    // --- web build: optimistic localStorage queue -------------------------
     // Writes apply to the mirror immediately (same instant-Signal-update UX
     // Local vault already has — see views/home.rs, which just does
     // `moments.write().push(created)` the moment this future resolves) and
@@ -187,6 +188,23 @@ impl SupabaseStorage {
     // (layouts/navbar.rs) instead of awaiting it here. A client-minted
     // `temp_id` stands in for the server's real id until the flush loop's
     // create actually lands — see sync_queue::QueuedOp's doc comment.
+    //
+    // --- native build (desktop GUI / bsb CLI): direct network -------------
+    // sync_queue/synced_mirror are browser-localStorage-backed (see their
+    // own doc comments) and always miss on native (their local_storage()
+    // stubs to None there — see synced_mirror.rs). Before this split,
+    // native writes went through the exact same queue-and-return-
+    // optimistically path as web: the write looked like it worked (the
+    // in-memory Signal updates right after), but nothing was ever queued
+    // anywhere, so it never reached Supabase at all — a silent, total
+    // write failure for the Synced vault on any native build. (Before
+    // sync_queue's local_storage() was itself guarded — see its own doc
+    // comment — this used to panic outright instead of silently dropping
+    // the write, which is how that gap first got noticed.) No offline
+    // queue exists for native yet, so these just call the real API and
+    // await it for real; a network failure surfaces to the caller
+    // immediately instead of being retried later.
+    #[cfg(not(feature = "native"))]
     pub async fn create_moment(&self, m: NewMomentType) -> Result<MomentType, StorageError> {
         let temp_id = Uuid::new_v4().to_string();
         let moment = MomentType {
@@ -212,6 +230,12 @@ impl SupabaseStorage {
         Ok(moment)
     }
 
+    #[cfg(feature = "native")]
+    pub async fn create_moment(&self, m: NewMomentType) -> Result<MomentType, StorageError> {
+        super::moment::createMoment(m, self.token.clone()).await.map_err(StorageError::Network)
+    }
+
+    #[cfg(not(feature = "native"))]
     pub async fn create_entity(&self, e: NewEntityType) -> Result<EntityType, StorageError> {
         let temp_id = Uuid::new_v4().to_string();
         let entity = EntityType {
@@ -231,6 +255,12 @@ impl SupabaseStorage {
         Ok(entity)
     }
 
+    #[cfg(feature = "native")]
+    pub async fn create_entity(&self, e: NewEntityType) -> Result<EntityType, StorageError> {
+        super::entity::createEntity(e, self.token.clone()).await.map_err(StorageError::Network)
+    }
+
+    #[cfg(not(feature = "native"))]
     pub async fn create_reaction(&self, r: NewReactionType) -> Result<ReactionType, StorageError> {
         let temp_id = Uuid::new_v4().to_string();
         let reaction = ReactionType {
@@ -248,6 +278,12 @@ impl SupabaseStorage {
         Ok(reaction)
     }
 
+    #[cfg(feature = "native")]
+    pub async fn create_reaction(&self, r: NewReactionType) -> Result<ReactionType, StorageError> {
+        super::moment::createReaction(r, self.token.clone()).await.map_err(StorageError::Network)
+    }
+
+    #[cfg(not(feature = "native"))]
     pub async fn update_moment_field(&self, id: String, field: &str, value: Value) -> Result<(), StorageError> {
         let coerced = super::coerce_fk_value(field, value.clone());
         let mut moments = synced_mirror::get_moments().unwrap_or_default();
@@ -267,6 +303,12 @@ impl SupabaseStorage {
         Ok(())
     }
 
+    #[cfg(feature = "native")]
+    pub async fn update_moment_field(&self, id: String, field: &str, value: Value) -> Result<(), StorageError> {
+        super::moment::update_moment_field(id, field, value, self.token.clone()).await.map_err(StorageError::Network)
+    }
+
+    #[cfg(not(feature = "native"))]
     pub async fn update_entity_field(&self, id: String, field: &str, value: Value) -> Result<(), StorageError> {
         let coerced = super::coerce_fk_value(field, value.clone());
         let mut entities = synced_mirror::get_entities().unwrap_or_default();
@@ -279,6 +321,11 @@ impl SupabaseStorage {
         synced_mirror::set_entities(&entities);
         sync_queue::push(QueuedOp::UpdateEntityField { id, field: field.to_string(), value, staged_updated_at });
         Ok(())
+    }
+
+    #[cfg(feature = "native")]
+    pub async fn update_entity_field(&self, id: String, field: &str, value: Value) -> Result<(), StorageError> {
+        super::entity::update_entity_field(id, field, value, self.token.clone()).await.map_err(StorageError::Network)
     }
 
     // Unlike Local's storage (see LocalStorage::reassign_moment_entity —
@@ -296,6 +343,7 @@ impl SupabaseStorage {
     // Soft delete, mirrored immediately (same coerce as update_moment_field
     // above uses, since this is really just a deleted_at patch server-side
     // too — see moment::deleteMoment).
+    #[cfg(not(feature = "native"))]
     pub async fn delete_moment(&self, moment: MomentType) -> Result<(), StorageError> {
         let deleted_at = chrono::Utc::now().to_rfc3339();
         let mut moments = synced_mirror::get_moments().unwrap_or_default();
@@ -307,13 +355,22 @@ impl SupabaseStorage {
         Ok(())
     }
 
+    #[cfg(feature = "native")]
+    pub async fn delete_moment(&self, moment: MomentType) -> Result<(), StorageError> {
+        super::moment::deleteMoment(moment, self.token.clone()).await.map_err(StorageError::Network)
+    }
+
     // A real hard delete server-side, which can fail on a live foreign-key
     // violation (something still references this entity) — unlike every
     // other write here, that rejection used to surface synchronously to the
     // caller (see the old direct-network version of this method). Now that
-    // it's queued, a rejection only shows up later in the flush loop's log,
-    // not in the UI at the moment of deletion — an accepted tradeoff of
-    // going optimistic (see the sync plan's "real risks" section).
+    // it's queued (web) a rejection only shows up later in the flush
+    // loop's log, not in the UI at the moment of deletion — an accepted
+    // tradeoff of going optimistic (see the sync plan's "real risks"
+    // section). Native calls straight through and gets the rejection back
+    // immediately, same as it always did before the optimistic queue
+    // existed.
+    #[cfg(not(feature = "native"))]
     pub async fn delete_entity(&self, id: String) -> Result<(), StorageError> {
         let mut entities = synced_mirror::get_entities().unwrap_or_default();
         entities.retain(|e| e.id != id);
@@ -322,6 +379,12 @@ impl SupabaseStorage {
         Ok(())
     }
 
+    #[cfg(feature = "native")]
+    pub async fn delete_entity(&self, id: String) -> Result<(), StorageError> {
+        super::entity::deleteEntity(id, self.token.clone()).await
+    }
+
+    #[cfg(not(feature = "native"))]
     pub async fn delete_reaction(&self, reaction: ReactionType) -> Result<(), StorageError> {
         let mut moments = synced_mirror::get_moments().unwrap_or_default();
         if let Some(m) = moments.iter_mut().find(|m| m.id == reaction.moment_id) {
@@ -334,10 +397,16 @@ impl SupabaseStorage {
         Ok(())
     }
 
+    #[cfg(feature = "native")]
+    pub async fn delete_reaction(&self, reaction: ReactionType) -> Result<(), StorageError> {
+        super::moment::deleteReaction(reaction, self.token.clone()).await.map_err(StorageError::Network)
+    }
+
     pub async fn get_deleted_moments(&self) -> Result<Vec<MomentType>, StorageError> {
         Ok(self.ensure_moments_seeded().await?.into_iter().filter(|m| m.deleted_at.is_some()).collect())
     }
 
+    #[cfg(not(feature = "native"))]
     pub async fn restore_moment(&self, id: String) -> Result<(), StorageError> {
         let mut moments = synced_mirror::get_moments().unwrap_or_default();
         if let Some(pos) = moments.iter().position(|m| m.id == id) {
@@ -346,6 +415,11 @@ impl SupabaseStorage {
         synced_mirror::set_moments(&moments);
         sync_queue::push(QueuedOp::RestoreMoment(id));
         Ok(())
+    }
+
+    #[cfg(feature = "native")]
+    pub async fn restore_moment(&self, id: String) -> Result<(), StorageError> {
+        super::moment::restoreMoment(id, self.token.clone()).await.map_err(StorageError::Network)
     }
 
     // "Delete my account" (2026-08-02, replacing the earlier data-only

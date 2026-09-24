@@ -1,5 +1,9 @@
 [application]
 
+[bundle]
+identifier = "com.aotisg.blackserverbook"
+publisher = "A.O. Poston"
+
 [web.app]
 
 # HTML title tag content

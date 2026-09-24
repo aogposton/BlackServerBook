@@ -60,10 +60,38 @@ pub fn views_list_cmp() -> Element {
     let mut hidden_views = state.hidden_views;
     let entities = state.entities;
     let is_desktop_viewport = state.is_desktop_viewport;
+    let mut find_open = state.find_open;
+    let mut organize_open = state.organize_open;
 
     rsx! {
         div {
             class: "flex flex-col gap-y-1",
+            // Find (2026-09-14) — a real button, not just a keyboard
+            // shortcut, so it's reachable on desktop too (the global
+            // keyboard-shortcut listener in layouts/navbar.rs is web-only,
+            // same reason on-the-fly's "o" shortcut doesn't exist there
+            // either — see that listener's own cfg gate). Sits above the
+            // Views list, not inside it — it's a mode, not a view.
+            a {
+                class: if *is_desktop_viewport.read() {
+                    "flex items-center gap-2 px-3 py-2 text-sm font-medium text-foreground hover:bg-muted rounded-md transition-colors cursor-pointer"
+                } else {
+                    "flex items-center gap-2 px-3 py-3 text-base font-medium text-foreground hover:bg-muted rounded-md transition-colors cursor-pointer"
+                },
+                onclick: move |_| find_open.set(true),
+                fa_search {}
+                span { "Find" }
+            }
+            a {
+                class: if *is_desktop_viewport.read() {
+                    "flex items-center gap-2 px-3 py-2 text-sm font-medium text-foreground hover:bg-muted rounded-md transition-colors cursor-pointer"
+                } else {
+                    "flex items-center gap-2 px-3 py-3 text-base font-medium text-foreground hover:bg-muted rounded-md transition-colors cursor-pointer"
+                },
+                onclick: move |_| organize_open.set(true),
+                fa_wand {}
+                span { "Organize" }
+            }
             for (view, icon, label) in VIEW_ENTRIES.iter().copied() {
                 if !hidden_views.read().contains(&view) {
                     div {

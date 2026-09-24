@@ -54,8 +54,20 @@ fn decode(raw: &str) -> Vec<QueuedOp> {
     serde_json::from_str(raw).unwrap_or_default()
 }
 
+// Same native-target hazard as synced_mirror.rs's local_storage() (see its
+// comment) — web_sys::window() panics on desktop, and no desktop-side
+// queue exists yet, so this always misses there. push/peek/remove_front
+// below already treat that as "queue unavailable" and no-op, which for a
+// desktop build means writes just go straight to the network instead of
+// being staged — fine for now since desktop has no offline story yet
+// either way.
+#[cfg(not(feature = "desktop"))]
 fn local_storage() -> Option<Storage> {
     web_sys::window().and_then(|w| w.local_storage().ok().flatten())
+}
+#[cfg(feature = "desktop")]
+fn local_storage() -> Option<Storage> {
+    None
 }
 
 fn load(storage: &Storage) -> Vec<QueuedOp> {

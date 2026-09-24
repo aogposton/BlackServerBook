@@ -27,6 +27,21 @@
 //                        Resolved against the target entity's open moments
 //                        at submit time (this module has no moments list to
 //                        search — see ParsedCapture.depends_on_title).
+//   before:<title>       the mirror image of depends: — instead of the
+//                        moment being typed depending on something that
+//                        already exists, an existing open moment (matched by
+//                        title, same rules as depends: above) becomes
+//                        dependent on the one being typed. bef: is a
+//                        shorthand alias. Exists because chains are usually
+//                        thought of end-first ("go to the store", then
+//                        working backwards to "get milk") rather than
+//                        front-first the way depends: alone requires — see
+//                        ParsedCapture.before_title.
+//   est:<duration>        rough time estimate — "30m", "1h", "1h30m", or a
+//                        bare number (minutes). estimate: is a shorthand
+//                        alias (spelled out the long way, unlike the
+//                        others, since "est" alone reads fine either way).
+//                        See parse_estimate_token for the accepted grammar.
 //   +<tag> / -<tag>      add / remove a tag (single word)
 //   +"<tag>" / -"<tag>"  add / remove a tag containing spaces
 //   ;t; / ;p; / ;n;      set the moment's type: task / promise / note —
@@ -50,6 +65,8 @@ pub enum TokenKind {
     TagRemove(String),
     Entity(String),
     Depends(String),
+    Before(String),
+    Estimate(i64),
     MomentType(i64),
 }
 
@@ -89,6 +106,17 @@ pub struct ParsedCapture {
     // module doc comment). The caller resolves this against the target
     // entity's open moments at submit time.
     pub depends_on_title: Option<String>,
+    // Raw typed text for before:/bef: — the mirror image of depends_on_title.
+    // This is the title of an *existing* open moment that should be made to
+    // depend on the moment currently being typed, once the caller has
+    // resolved it against the real moments list at submit time (see
+    // before: in the module doc comment above).
+    pub before_title: Option<String>,
+    // Rough time estimate in whole minutes, from est:/estimate: (see
+    // parse_estimate_token) — None if the value didn't parse as a
+    // recognized duration, same "left as plain text" convention as an
+    // unrecognized date.
+    pub estimate_minutes: Option<i64>,
     pub moment_type_id: Option<i64>,
 }
 
@@ -99,6 +127,7 @@ impl ParsedCapture {
             || self.scheduled_at.is_some()
             || self.until_at.is_some()
             || !self.tags_add.is_empty()
+            || self.estimate_minutes.is_some()
     }
 }
 
@@ -156,6 +185,52 @@ fn parse_date_token(val: &str) -> Option<String> {
     crate::taskwarrior_date::parse_taskwarrior_date(val, chrono::Utc::now())
 }
 
+// Parses a rough duration for est:/estimate: — "30m", "1h", "1h30m", "2hr",
+// "45min", or a bare number (interpreted as minutes) — into whole minutes.
+// None for anything that doesn't parse as a duration at all (left as plain
+// text, same "unrecognized stays inert" rule every other keyword follows),
+// including a value that parses to zero minutes (not a meaningful estimate).
+pub(crate) fn parse_estimate_token(val: &str) -> Option<i64> {
+    let bytes = val.as_bytes();
+    let mut idx = 0usize;
+    let mut total_minutes: i64 = 0;
+    let mut saw_unit = false;
+    while idx < bytes.len() {
+        let start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx == start {
+            return None;
+        }
+        let n: i64 = val[start..idx].parse().ok()?;
+        let unit_start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_alphabetic() {
+            idx += 1;
+        }
+        let unit = &val[unit_start..idx];
+        if unit.is_empty() {
+            // A bare number only counts as a whole value, not a prefix of
+            // one — "30" is 30 minutes, but leaves nothing dangling
+            // half-parsed for something like "30x".
+            if idx != bytes.len() {
+                return None;
+            }
+            total_minutes += n;
+            saw_unit = true;
+        } else if unit.starts_with('h') {
+            total_minutes += n * 60;
+            saw_unit = true;
+        } else if unit.starts_with('m') {
+            total_minutes += n;
+            saw_unit = true;
+        } else {
+            return None;
+        }
+    }
+    if saw_unit && total_minutes > 0 { Some(total_minutes) } else { None }
+}
+
 fn classify_word(word: &str) -> TokenKind {
     // Semicolons, not colons — deliberately, sits right on the home row
     // with no shift needed, and doesn't visually collide with due:/
@@ -208,6 +283,12 @@ fn classify_word(word: &str) -> TokenKind {
                     }
                 }
                 "depends" | "deps" => return TokenKind::Depends(val.to_string()),
+                "before" | "bef" => return TokenKind::Before(val.to_string()),
+                "estimate" | "est" => {
+                    if let Some(mins) = parse_estimate_token(val) {
+                        return TokenKind::Estimate(mins);
+                    }
+                }
                 _ => {}
             }
         }
@@ -288,6 +369,21 @@ pub fn tokenize(input: &str, entities: &[EntityType]) -> Vec<Token> {
                 continue 'outer;
             }
         }
+        // before:"..."/bef:"..." — same quoted-value trick, mirroring the
+        // depends:/deps: handling just above.
+        if let Some(key) = ["before:\"", "bef:\""].iter().find(|k| input[byte_pos..].starts_with(**k)) {
+            let after_key = byte_pos + key.len() - 1; // position of the opening quote itself
+            if let Some((inner, end)) = read_quoted(input, after_key) {
+                let kind = if inner.is_empty() { TokenKind::Plain } else { TokenKind::Before(inner) };
+                tokens.push(Token { text: input[byte_pos..end].to_string(), kind });
+                let mut j = i;
+                while j < chars.len() && chars[j].0 < end {
+                    j += 1;
+                }
+                i = j;
+                continue 'outer;
+            }
+        }
         if ch == '+' || ch == '-' {
             let after = byte_pos + ch.len_utf8();
             if input[after..].starts_with('"') {
@@ -359,6 +455,8 @@ pub fn parse(input: &str, entities: &[EntityType]) -> ParsedCapture {
                 }
             }
             TokenKind::Depends(title) => cap.depends_on_title = Some(title.clone()),
+            TokenKind::Before(title) => cap.before_title = Some(title.clone()),
+            TokenKind::Estimate(mins) => cap.estimate_minutes = Some(*mins),
             TokenKind::MomentType(id) => cap.moment_type_id = Some(*id),
         }
     }
@@ -458,6 +556,35 @@ pub fn apply_depends(current: &str, start: usize, title: &str) -> String {
         format!("{}depends:\"{title}\" ", &current[..start])
     } else {
         format!("{}depends:{title} ", &current[..start])
+    }
+}
+
+// Mirror of trailing_depends_query for before:/bef: — same end-of-string,
+// in-progress-only, unquoted-only approach, for the same reasons.
+pub fn trailing_before_query(input: &str) -> Option<DependsQuery<'_>> {
+    let last_word_start = input.char_indices().rev()
+        .find(|&(_, c)| c.is_whitespace())
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(0);
+    let last_word = &input[last_word_start..];
+    for prefix in ["before:", "bef:"] {
+        if let Some(query) = last_word.strip_prefix(prefix) {
+            if !query.starts_with('"') {
+                return Some(DependsQuery { start: last_word_start, query });
+            }
+        }
+    }
+    None
+}
+
+// Mirror of apply_depends for before:/bef: — always writes the canonical
+// "before:" form regardless of which alias was being typed, same convention
+// apply_depends already follows for depends:/deps:.
+pub fn apply_before(current: &str, start: usize, title: &str) -> String {
+    if title.chars().any(char::is_whitespace) {
+        format!("{}before:\"{title}\" ", &current[..start])
+    } else {
+        format!("{}before:{title} ", &current[..start])
     }
 }
 
@@ -618,6 +745,54 @@ mod tests {
     fn apply_depends_quotes_multi_word_titles_only() {
         assert_eq!(apply_depends("Ship it depends:rev", "Ship it ".len(), "review"), "Ship it depends:review ");
         assert_eq!(apply_depends("Ship it depends:rev", "Ship it ".len(), "final review"), "Ship it depends:\"final review\" ");
+    }
+
+    #[test]
+    fn before_and_bef_capture_a_raw_title_to_resolve_later() {
+        let cap = parse("Go to the store before:milk", &entities());
+        assert_eq!(cap.before_title, Some("milk".to_string()));
+        assert_eq!(cap.title, "Go to the store");
+
+        let cap = parse("Go to the store bef:\"get milk and eggs\"", &entities());
+        assert_eq!(cap.before_title, Some("get milk and eggs".to_string()));
+        assert_eq!(cap.title, "Go to the store");
+    }
+
+    #[test]
+    fn trailing_before_query_detects_in_progress_typing() {
+        assert_eq!(trailing_before_query("Go to the store before:mi").map(|q| q.query), Some("mi"));
+        assert_eq!(trailing_before_query("Go to the store bef:mi").map(|q| q.query), Some("mi"));
+        assert_eq!(trailing_before_query("Go to the store"), None);
+        // A closed quoted form isn't "in progress" anymore.
+        assert_eq!(trailing_before_query("Go to the store bef:\"get milk\" "), None);
+    }
+
+    #[test]
+    fn apply_before_quotes_multi_word_titles_only() {
+        assert_eq!(apply_before("Go to the store bef:mi", "Go to the store ".len(), "milk"), "Go to the store before:milk ");
+        assert_eq!(apply_before("Go to the store bef:mi", "Go to the store ".len(), "get milk and eggs"), "Go to the store before:\"get milk and eggs\" ");
+    }
+
+    #[test]
+    fn est_and_estimate_parse_common_duration_shapes() {
+        assert_eq!(parse("Write report est:30m", &entities()).estimate_minutes, Some(30));
+        assert_eq!(parse("Write report est:1h", &entities()).estimate_minutes, Some(60));
+        assert_eq!(parse("Write report est:1h30m", &entities()).estimate_minutes, Some(90));
+        assert_eq!(parse("Write report estimate:2hr", &entities()).estimate_minutes, Some(120));
+        assert_eq!(parse("Write report est:45min", &entities()).estimate_minutes, Some(45));
+        assert_eq!(parse("Write report est:90", &entities()).estimate_minutes, Some(90));
+        assert_eq!(parse("Write report", &entities()).estimate_minutes, None);
+    }
+
+    #[test]
+    fn est_rejects_garbage_and_zero() {
+        let cap = parse("Write report est:whenever", &entities());
+        assert_eq!(cap.estimate_minutes, None);
+        assert_eq!(cap.title, "Write report est:whenever");
+
+        // Zero isn't a meaningful estimate — left inert same as any other
+        // unrecognized value.
+        assert_eq!(parse("Write report est:0m", &entities()).estimate_minutes, None);
     }
 
     #[test]

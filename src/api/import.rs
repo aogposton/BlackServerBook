@@ -297,6 +297,7 @@ pub async fn import_backup(target_vault: VaultKind, token: Option<String>, yaml:
                 momento_completed_occurrences: entry.momento_completed_occurrences.clone(),
                 momento_excluded_occurrences: entry.momento_excluded_occurrences.clone(),
                 reveal_lead: entry.reveal_lead.clone(),
+                estimate_minutes: entry.estimate_minutes,
             };
             pending_metadata.push((created.id.clone(), base_meta, entry.depends_on.clone(), entry.additional_entity_refs.clone()));
 

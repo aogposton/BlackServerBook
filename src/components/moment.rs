@@ -38,6 +38,19 @@ use crate::quick_capture::{self, TokenKind};
 // bare-datetime string for display/editing. Returns the input unchanged if
 // it doesn't parse (matches every other call site's fail-open posture for
 // these fields).
+// Formats a stored estimate_minutes value for display — "~45m", "~1h",
+// "~1h30m". The leading "~" matches how this is described everywhere else
+// in the UI (a rough estimate, not a precise duration).
+fn format_estimate_minutes(total_minutes: i64) -> String {
+    let hours = total_minutes / 60;
+    let minutes = total_minutes % 60;
+    match (hours, minutes) {
+        (0, m) => format!("~{m}m"),
+        (h, 0) => format!("~{h}h"),
+        (h, m) => format!("~{h}h{m}m"),
+    }
+}
+
 fn utc_str_to_local(stored: &str, offset_minutes: i32) -> String {
     let Some(dt) = crate::urgency::parse_moment_datetime(stored) else { return stored.to_string(); };
     let local = dt.naive_utc() - chrono::Duration::minutes(offset_minutes as i64);
@@ -889,7 +902,8 @@ pub fn MomentCmp(props: MomentCmpProps) -> Element {
         .map(|p| match p { "H" => "High", "M" => "Medium", "L" => "Low", other => other }.to_string());
     let project_label = props.moment.metadata.as_ref().and_then(|m| m.project.clone());
     let tag_labels: Vec<String> = props.moment.metadata.as_ref().map(|m| m.tags.clone()).unwrap_or_default();
-    let has_full_line = is_full && (!desc_preview.is_empty() || priority_label.is_some() || project_label.is_some() || !tag_labels.is_empty());
+    let estimate_label = props.moment.metadata.as_ref().and_then(|m| m.estimate_minutes).map(format_estimate_minutes);
+    let has_full_line = is_full && (!desc_preview.is_empty() || priority_label.is_some() || project_label.is_some() || !tag_labels.is_empty() || estimate_label.is_some());
 
     // Deliberately NOT a separate use_signal seeded once at mount — this
     // component instance persists across re-renders (same list position),
@@ -989,6 +1003,11 @@ pub fn MomentCmp(props: MomentCmpProps) -> Element {
                         let vault = active_vault;
         let id = updated.clone().id;
         spawn(async move {
+            // gloo-timers' TimeoutFuture is wasm-only under the hood — panics
+            // on a native target, same hazard as document::eval/web_sys
+            // elsewhere in this app. Desktop just skips the fade-out delay
+            // and completes immediately rather than waiting on it.
+            #[cfg(not(feature = "desktop"))]
             if checked {
                 gloo_timers::future::TimeoutFuture::new(350).await;
             }
@@ -1081,6 +1100,12 @@ pub fn MomentCmp(props: MomentCmpProps) -> Element {
                                 "{proj}"
                             }
                         }
+                        if let Some(est) = &estimate_label {
+                            span {
+                                class: "text-xs px-1.5 py-0.5 rounded bg-muted text-muted-foreground shrink-0",
+                                "{est}"
+                            }
+                        }
                         for tag in tag_labels.iter() {
                             span {
                                 class: "text-xs px-1.5 py-0.5 rounded bg-muted text-muted-foreground shrink-0",
@@ -1116,7 +1141,6 @@ pub fn MomentInputCmp() -> Element {
     let project_filter = state.project_filter;
     let auth_token = state.auth_token;
     let active_vault = state.active_vault;
-    let mut selected_entity = use_signal(|| None::<String>);
     // Description had a signal declared here before but nothing in this
     // component ever rendered a field for it — form_data.description (what
     // actually gets submitted, below) was always empty. Tab now reveals a
@@ -1153,9 +1177,7 @@ pub fn MomentInputCmp() -> Element {
 
         if let Some(entity) = current_entity.read().clone() {
             f.entity_sel = entity.id.clone();
-            selected_entity.set(Some(entity.name));
         }else{
-            selected_entity.set(Some("Self".to_string()));
             f.entity_sel = active_vault.read().effective(&auth_token.read()).resolve_self_entity_id(&entities.read()).unwrap_or_default();
         }
 
@@ -1166,9 +1188,7 @@ pub fn MomentInputCmp() -> Element {
     use_effect(move || {
         if let Some(entity) = current_entity.read().clone() {
             form.write().entity_sel = entity.id.clone();
-            selected_entity.set(Some(entity.name));
         }else{
-            selected_entity.set(Some("Self".to_string()));
             form.write().entity_sel = active_vault.read().effective(&auth_token.read()).resolve_self_entity_id(&entities.read()).unwrap_or_default();
         }
     });
@@ -1187,10 +1207,8 @@ pub fn MomentInputCmp() -> Element {
         let mut reset_form = MomentForm::default();
 
         if let Some(entity) = current_entity.read().clone() {
-            selected_entity.set(Some(entity.name));
             reset_form.entity_sel = entity.id.clone();
         }else{
-            // selected_entity.set("Self".to_string());
             reset_form.entity_sel = form_data.entity_sel.clone();
         }
 
@@ -1256,6 +1274,29 @@ pub fn MomentInputCmp() -> Element {
                         })
                         .into_iter()
                         .collect();
+                    // before:/bef: is the mirror image of depends_on_title
+                    // just above — instead of this new moment depending on
+                    // an existing one, an existing one (matched by title,
+                    // same rules) starts depending on this new moment. Lets
+                    // a chain be typed end-first ("go to the store", then
+                    // "get milk bef:go to the store") instead of always
+                    // having to start at the front the way depends: alone
+                    // requires. Reuses add_dependency (the same helper the
+                    // DAG view's drag-and-drop authoring uses) so the write
+                    // goes through the same "read current, append, patch"
+                    // path as every other dependency edit.
+                    let before_target_id = parsed.before_title.clone()
+                        .and_then(|before_title| {
+                            moments.read().iter()
+                                .find(|m| m.entity_id == created_entity_id
+                                    && m.id != created_id
+                                    && m.completed_at.is_none()
+                                    && m.title.to_lowercase() == before_title.to_lowercase())
+                                .map(|m| m.id.clone())
+                        });
+                    if let Some(target_id) = before_target_id {
+                        add_dependency(&storage, moments, target_id, created_id.clone()).await;
+                    }
                     let effective_project = parsed.project.clone().or_else(|| default_project.clone());
                     if parsed.has_metadata() || effective_project.is_some() || !dep_ids.is_empty() || !parsed.additional_entity_ids.is_empty() {
                         let meta = MomentMetadata {
@@ -1273,6 +1314,7 @@ pub fn MomentInputCmp() -> Element {
                             momento_completed_occurrences: vec![],
                             momento_excluded_occurrences: vec![],
                             reveal_lead: None,
+                            estimate_minutes: parsed.estimate_minutes,
                         };
                         if storage.update_moment_field(created_id.clone(), "metadata", serde_json::json!(meta)).await.is_ok() {
                             if let Some(m) = moments.write().iter_mut().find(|m| m.id == created_id) {
@@ -1299,103 +1341,65 @@ pub fn MomentInputCmp() -> Element {
             class: "mx-4 my-2 rounded-xl border border-border bg-muted/20 shadow-sm p-4",
             div {
                 class: "flex items-center gap-2",
-                div {
-                    class: "flex-1",
-                    QuickCaptureInput {
-                        value: title.read().clone(),
-                        // Not documenting the taskwarrior-style syntax here on
-                        // purpose — it read as confusing noise to new users.
-                        // Power users find @-mentions/pri:/due:/+tags/;t;/;p;/;n;
-                        // on their own (or from docs), same as any other
-                        // power-user shortcut isn't advertised in a plain
-                        // placeholder.
-                        placeholder: "What's on your mind?".to_string(),
-                        entities: entities.read().clone(),
-                        moments: moments.read().clone(),
-                        on_input: move |v: String| {
-                            // A completed @mention should be reflected on
-                            // the right-hand selector immediately, not just
-                            // silently honored at submit time — otherwise
-                            // there's no visible confirmation of who the
-                            // moment is actually going to before you hit
-                            // enter.
-                            if let Some(entity_id) = quick_capture::parse(&v, &entities.read()).entity_id {
-                                if let Some(entity) = entities.read().iter().find(|e| e.id == entity_id) {
-                                    selected_entity.set(Some(entity.name.clone()));
-                                    form.write().entity_sel = entity_id.clone();
-                                }
-                            }
-                            title.set(v);
-                        },
-                        on_submit: move |_| submit_moment(),
-                        on_tab: move |_| {
-                            description_open.set(true);
-                            let el = description_el.read().clone();
-                            spawn(async move {
-                                if let Some(el) = el {
-                                    let _ = el.set_focus(true).await;
-                                }
-                            });
-                        },
-                        on_add_entity: move |name: String| {
-                            // Bare name only, nothing else — the whole
-                            // point is skipping the New Entity form for
-                            // quick capture. Details can be filled in later
-                            // from the Info panel.
-                            let token = auth_token;
-                            let vault = active_vault;
-                            spawn(async move {
-                                let storage = ActiveStorage::for_vault(*vault.read(), token.read().clone());
-                                let new_entity = NewEntityType {
-                                    name,
-                                    entity_type_id: None,
-                                    parent_entity_id: None,
-                                    user_id: None,
-                                    archived_at: None,
-                                    metadata: None,
-                                };
-                                match storage.create_entity(new_entity).await {
-                                    Ok(created) => {
-                                        entities.write().insert(0, created);
-                                    }
-                                    Err(e) => clog!("Error creating entity: {}", e),
-                                }
-                            });
-                        },
-                        input_el: title_el,
-                    }
-                }
-                Dropdown {
-                    DropdownTrigger {
-                        Button {
-                            variant: ButtonVariant::Secondary,
-                            size: ButtonSize::Medium,
-                            style: "height: 2.5rem;",
-                            {selected_entity.read().clone().unwrap_or("Self".to_string())}
-                            " ⌄"
-                        }
-                    }
-                    DropdownContent {
-                        align: "end",
-                        // Self is already the default option (the trigger
-                        // label above) — omit it here so it isn't offered
-                        // twice.
-                        for entity in entities.iter().filter(|e| !is_self_entity(e)) {
-                            DropdownItem::<String> {
-                                value:  "{entity.id}".to_string(),
-                                index: 0,
-                                on_select: {
-                                    let name = entity.name.clone();
-                                    let id = entity.id.clone();
-                                    move |_| {
-                                        *selected_entity.write() = Some(name.clone());
-                                        form.write().entity_sel = id.clone().to_string();
-                                    }
-                                },
-                                "{entity.name}"
+                QuickCaptureInput {
+                    value: title.read().clone(),
+                    // Not documenting the taskwarrior-style syntax here on
+                    // purpose — it read as confusing noise to new users.
+                    // Power users find @-mentions/pri:/due:/+tags/;t;/;p;/;n;
+                    // on their own (or from docs), same as any other
+                    // power-user shortcut isn't advertised in a plain
+                    // placeholder.
+                    placeholder: "What's on your mind?".to_string(),
+                    entities: entities.read().clone(),
+                    moments: moments.read().clone(),
+                    on_input: move |v: String| {
+                        // A completed @mention still updates form.entity_sel
+                        // immediately (rather than waiting for submit) so
+                        // it's the value in effect if submit ever falls
+                        // back to it — see entity_id's unwrap_or below.
+                        if let Some(entity_id) = quick_capture::parse(&v, &entities.read()).entity_id {
+                            if entities.read().iter().any(|e| e.id == entity_id) {
+                                form.write().entity_sel = entity_id.clone();
                             }
                         }
-                    }
+                        title.set(v);
+                    },
+                    on_submit: move |_| submit_moment(),
+                    on_tab: move |_| {
+                        description_open.set(true);
+                        let el = description_el.read().clone();
+                        spawn(async move {
+                            if let Some(el) = el {
+                                let _ = el.set_focus(true).await;
+                            }
+                        });
+                    },
+                    on_add_entity: move |name: String| {
+                        // Bare name only, nothing else — the whole
+                        // point is skipping the New Entity form for
+                        // quick capture. Details can be filled in later
+                        // from the Info panel.
+                        let token = auth_token;
+                        let vault = active_vault;
+                        spawn(async move {
+                            let storage = ActiveStorage::for_vault(*vault.read(), token.read().clone());
+                            let new_entity = NewEntityType {
+                                name,
+                                entity_type_id: None,
+                                parent_entity_id: None,
+                                user_id: None,
+                                archived_at: None,
+                                metadata: None,
+                            };
+                            match storage.create_entity(new_entity).await {
+                                Ok(created) => {
+                                    entities.write().insert(0, created);
+                                }
+                                Err(e) => clog!("Error creating entity: {}", e),
+                            }
+                        });
+                    },
+                    input_el: title_el,
                 }
             }
 
@@ -1450,9 +1454,10 @@ pub struct QuickCaptureInputProps {
     pub value: String,
     pub placeholder: String,
     pub entities: Vec<EntityType>,
-    // For the depends:/deps: dropdown — matched by title, same live-search
-    // treatment as @mention gets for entities, so "no way I'm going to
-    // remember whole task names" isn't a real constraint anymore.
+    // For the depends:/deps: and before:/bef: dropdowns — matched by title,
+    // same live-search treatment as @mention gets for entities, so "no way
+    // I'm going to remember whole task names" isn't a real constraint
+    // anymore.
     pub moments: Vec<MomentType>,
     pub on_input: EventHandler<String>,
     pub on_submit: EventHandler<()>,
@@ -1560,6 +1565,32 @@ pub fn QuickCaptureInput(props: QuickCaptureInputProps) -> Element {
     };
     let depends_start = depends_query.map(|d| d.start).unwrap_or(0);
 
+    // before:/bef: — same live-search dropdown as depends:/deps: above
+    // (see quick_capture::trailing_before_query), mutually exclusive with
+    // both @mentions and depends: for the same "only one prefix at a time"
+    // reason.
+    let before_query = if mention.is_none() && !is_depends_mode {
+        quick_capture::trailing_before_query(&value)
+    } else {
+        None
+    };
+    let is_before_mode = before_query.is_some();
+    let before_matches: Vec<MomentType> = match &before_query {
+        Some(b) => {
+            let q_lower = b.query.to_lowercase();
+            let mut list: Vec<MomentType> = props.moments.iter()
+                .filter(|m| m.completed_at.is_none())
+                .filter(|m| m.title.to_lowercase().contains(&q_lower))
+                .cloned()
+                .collect();
+            list.sort_by_key(|m| (!m.title.to_lowercase().starts_with(&q_lower), m.title.to_lowercase()));
+            list.truncate(8);
+            list
+        }
+        None => Vec::new(),
+    };
+    let before_start = before_query.map(|b| b.start).unwrap_or(0);
+
     let mention_query = mention.as_ref().map(|m| m.query.to_string());
     let matches: Vec<EntityType> = match &mention {
         Some(m) => {
@@ -1584,11 +1615,18 @@ pub fn QuickCaptureInput(props: QuickCaptureInputProps) -> Element {
         .filter(|q| !q.is_empty())
         .is_some_and(|q| !matches.iter().any(|e| e.name.to_lowercase() == q.to_lowercase()));
     let add_new_name = mention_query.as_deref().map(str::trim).unwrap_or("").to_string();
-    // is_depends_mode alone (not just !dep_matches.is_empty()) keeps the
-    // dropdown open even with zero candidates, so "No matching open tasks"
-    // below can actually render instead of just silently doing nothing.
-    let dropdown_open = !matches.is_empty() || show_add_new || is_depends_mode;
-    let option_count = if is_depends_mode { dep_matches.len() } else { matches.len() + if show_add_new { 1 } else { 0 } };
+    // is_depends_mode/is_before_mode alone (not just the matches list being
+    // non-empty) keeps the dropdown open even with zero candidates, so "No
+    // matching open tasks" below can actually render instead of just
+    // silently doing nothing.
+    let dropdown_open = !matches.is_empty() || show_add_new || is_depends_mode || is_before_mode;
+    let option_count = if is_depends_mode {
+        dep_matches.len()
+    } else if is_before_mode {
+        before_matches.len()
+    } else {
+        matches.len() + if show_add_new { 1 } else { 0 }
+    };
     if dropdown_open && *highlighted.read() >= option_count {
         highlighted.set(0);
     }
@@ -1615,6 +1653,7 @@ pub fn QuickCaptureInput(props: QuickCaptureInputProps) -> Element {
                     let matches = matches.clone();
                     let add_new_name = add_new_name.clone();
                     let dep_matches = dep_matches.clone();
+                    let before_matches = before_matches.clone();
                     move |e: Event<KeyboardData>| {
                         if dropdown_open && option_count > 0 {
                             match e.key() {
@@ -1634,6 +1673,10 @@ pub fn QuickCaptureInput(props: QuickCaptureInputProps) -> Element {
                                     if is_depends_mode {
                                         if let Some(m) = dep_matches.get(h) {
                                             on_input.call(quick_capture::apply_depends(&value, depends_start, &m.title));
+                                        }
+                                    } else if is_before_mode {
+                                        if let Some(m) = before_matches.get(h) {
+                                            on_input.call(quick_capture::apply_before(&value, before_start, &m.title));
                                         }
                                     } else if h < matches.len() {
                                         apply_selected_mention(&value, mention_start, &matches, h, on_input);
@@ -1714,6 +1757,27 @@ pub fn QuickCaptureInput(props: QuickCaptureInputProps) -> Element {
                         }
                     }
                     if is_depends_mode && dep_matches.is_empty() {
+                        div {
+                            class: "px-3 py-1.5 text-sm text-muted-foreground",
+                            "No matching open tasks"
+                        }
+                    }
+                    for (i, bef) in before_matches.iter().enumerate() {
+                        div {
+                            key: "{bef.id}",
+                            class: if i == *highlighted.read() { "px-3 py-1.5 text-sm cursor-pointer bg-muted" } else { "px-3 py-1.5 text-sm cursor-pointer" },
+                            onmousedown: {
+                                let value = value.clone();
+                                let title = bef.title.clone();
+                                move |e: Event<MouseData>| {
+                                    e.prevent_default();
+                                    on_input.call(quick_capture::apply_before(&value, before_start, &title));
+                                }
+                            },
+                            "{bef.title}"
+                        }
+                    }
+                    if is_before_mode && before_matches.is_empty() {
                         div {
                             class: "px-3 py-1.5 text-sm text-muted-foreground",
                             "No matching open tasks"
@@ -2411,6 +2475,44 @@ pub fn ab_task_cmp() -> Element {
 
                                 div {
                                     class: "flex flex-col gap-y-1.5",
+                                    label { class: "block mb-1.5 text-xs font-medium text-foreground", "Estimate (minutes)" }
+                                    // Deliberately a bare-minutes number, not the richer
+                                    // "30m"/"1h30m" grammar est:/estimate: accepts in
+                                    // quick-capture — that grammar is parsed once from a
+                                    // finished string at submit time, but reformatting a
+                                    // live-typed value back into this field on every
+                                    // keystroke (e.g. "1h3" -> "1h3m") would fight the
+                                    // user's own typing mid-edit. A plain number round-
+                                    // trips as itself with no reformatting, so it's safe
+                                    // to bind directly like Project's field above.
+                                    input {
+                                        r#type: "number",
+                                        min: "0",
+                                        step: "5",
+                                        class: "w-full rounded-md border border-input bg-background text-sm text-foreground px-3 py-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                                        placeholder: "e.g. 30",
+                                        value: "{current_metadata.estimate_minutes.map(|m| m.to_string()).unwrap_or_default()}",
+                                        oninput: {
+                                            let id = id.clone();
+                                            move |e: Event<FormData>| {
+                                                let id = id.clone();
+                                                let token = auth_token;
+                                                let vault = active_vault;
+                                                let val = e.value();
+                                                let new_estimate = val.trim().parse::<i64>().ok().filter(|m| *m > 0);
+                                                spawn(async move {
+                                                    let storage = ActiveStorage::for_vault(*vault.read(), token.read().clone());
+                                                    patch_moment_metadata(&storage, moments, id, |m| {
+                                                        m.estimate_minutes = new_estimate;
+                                                    }).await;
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+
+                                div {
+                                    class: "flex flex-col gap-y-1.5",
                                     label { class: "block mb-1.5 text-xs font-medium text-foreground", "Scheduled" }
                                     input {
                                         r#type: "datetime-local",
@@ -3061,6 +3163,7 @@ pub fn OnTheFlyCmp() -> Element {
                                                         momento_completed_occurrences: vec![],
                                                         momento_excluded_occurrences: vec![],
                                                         reveal_lead: None,
+                                                        estimate_minutes: parsed.estimate_minutes,
                                                     };
                                                     if storage.update_moment_field(created_id.clone(), "metadata", serde_json::json!(meta)).await.is_ok() {
                                                         if let Some(m) = moments.write().iter_mut().find(|m| m.id == created_id) {

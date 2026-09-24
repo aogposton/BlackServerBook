@@ -15,6 +15,8 @@ use crate::components::{
     MomentInputCmp,
     FullScreenEditorModalCmp,
     OnTheFlyCmp,
+    FindCmp,
+    OrganizeCmp,
     ab_task_cmp,
     ab_story_cmp,
     ab_stats_cmp,
@@ -847,6 +849,12 @@ pub fn Navbar() -> Element {
     // doesn't have to wait up to an hour to actually flush. `sync_flushing`
     // guards against the periodic tick and the 'online' listener below
     // both firing a flush at once.
+    // TimeoutFuture (gloo-timers) is wasm-only under the hood — same
+    // native-target hazard as everywhere else in this file — and
+    // synced_mirror/sync_queue already no-op on desktop (see their own
+    // local_storage() guards), so there's nothing for this loop to flush
+    // there yet either.
+    #[cfg(not(feature = "desktop"))]
     use_effect(move || {
         if *sync_flush_loop_started.read() {
             return;
@@ -870,6 +878,9 @@ pub fn Navbar() -> Element {
     // Flushes immediately on reconnect instead of waiting for the next
     // periodic tick above — same eval-listener pattern as
     // VIEWPORT_SCRIPT/GLOBAL_KEYDOWN_SCRIPT.
+    // document::eval is a web-only bridge to real JS — panics on a native
+    // target, same reasoning as the loop above.
+    #[cfg(not(feature = "desktop"))]
     use_effect(move || {
         if *sync_online_listener_started.read() {
             return;
@@ -893,6 +904,10 @@ pub fn Navbar() -> Element {
     // Started once per mounted session, same guard pattern as the keyboard
     // listener below — see VIEWPORT_SCRIPT/AppState::is_desktop_viewport for
     // why this exists instead of a CSS breakpoint.
+    // document::eval is web-only (panics on a native target) — desktop
+    // already defaults is_desktop_viewport/sidebar_collapsed to sane
+    // values (see main.rs), it just doesn't react to window resizes yet.
+    #[cfg(not(feature = "desktop"))]
     use_effect(move || {
         if *viewport_listener_started.read() {
             return;
@@ -913,6 +928,7 @@ pub fn Navbar() -> Element {
 
     // One-shot, same guard pattern as above — see
     // AppState::local_utc_offset_minutes/TIMEZONE_OFFSET_SCRIPT.
+    #[cfg(not(feature = "desktop"))]
     use_effect(move || {
         if *timezone_offset_read.read() {
             return;
@@ -928,6 +944,9 @@ pub fn Navbar() -> Element {
 
     // Started once per mounted session, same guard pattern as the token
     // refresh loop below.
+    // document::eval is web-only, same as the listeners above — desktop's
+    // global keyboard shortcuts (n/o/Escape) don't exist yet.
+    #[cfg(not(feature = "desktop"))]
     use_effect(move || {
         if *keyboard_listener_started.read() {
             return;
@@ -1217,6 +1236,8 @@ pub fn Navbar() -> Element {
             style: "background-color:{BG};",
             FullScreenEditorModalCmp { }
             OnTheFlyCmp { }
+            FindCmp { }
+            OrganizeCmp { }
             button {
                 id: "add-moment-button",
                 class: if *is_desktop_viewport.read() { "hidden" } else { "fixed h-14 w-14 bottom-6 right-6 z-51 rounded-full shadow-lg flex items-center justify-center text-2xl font-semibold text-white transition-transform duration-200 hover:scale-105 active:scale-95" },
